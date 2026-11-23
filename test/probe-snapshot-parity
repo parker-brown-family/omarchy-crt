@@ -201,6 +201,45 @@ try:
     frozen = over("hyprpicker")
     verdict(frozen != bare and "// hyprpicker" in frozen, "the screenshot freeze keeps its flat claim")
 
+    # Omarchy 4.5 made the bar's surface span its whole screen and reserve only its
+    # strip. Claimed whole it is first in the list and flat, so no tile ever bows
+    # (2026-11-23). Its dock stays mapped while hidden, over the tile beneath it.
+    def desk45(edges, bar, *tiles, transform=0, scale=1.0, w=1920, h=1080, dock=None, x=0):
+        m = monitor(0, "A", w, h, x=x, scale=scale, transform=transform, focused=True)
+        if edges is not None:
+            m["reserved"] = edges
+        (SB / "monitors.json").write_text(json.dumps([m]))
+        (SB / "clients.json").write_text(json.dumps(list(tiles)))
+        levels = {"2": [layer(*bar, "omarchy-bar")] + ([layer(*dock, "omarchy-dock")] if dock else [])}
+        (SB / "layers.json").write_text(json.dumps({"A": {"levels": levels}}))
+        return [(r["class"], r["x"], r["y"], r["w"], r["h"], r["curv"]) for r in crt.tube_rows()]
+
+    tall = client(1, 10, 40, 1900, 1000)
+    tile45 = ("probe", 10, 40, 1900, 1000, 1)
+    for edge, edges, strip in (("top", [0, 26, 0, 0], (0, 0, 1920, 26)),
+                               ("bottom", [0, 0, 0, 26], (0, 1054, 1920, 26)),
+                               ("left", [26, 0, 0, 0], (0, 0, 26, 1080)),
+                               ("right", [0, 0, 26, 0], (1894, 0, 26, 1080))):
+        rows = desk45(edges, (0, 0, 1920, 1080), client(1, 30, 40, 1860, 1000))
+        verdict(("omarchy-bar", *strip, 0) in rows and len(rows) == 2 and rows[-1][5] == 1,
+                f"a full-screen bar on the {edge} claims only its strip", str(rows))
+    rows = desk45([0, 26, 0, 0], (1600, 0, 1080, 1920), client(1, 1613, 39, 1054, 926),
+                  transform=3, x=1600)
+    verdict([r for r in rows if r[0] == "omarchy-bar"] == [("omarchy-bar", 1894, 0, 26, 1080, 0)]
+            and rows[-1][0] == "probe" and rows[-1][5] == 1,
+            "and on a turned monitor the strip turns with it", str(rows))
+    rows = desk45([0, 26, 0, 0], (0, 0, 1600, 1000), client(1, 10, 36, 1580, 954),
+                  scale=1.6, w=2560, h=1600)
+    verdict(("omarchy-bar", 0, 0, 2560, 41.6, 0) in rows, "and on a scaled one it scales", str(rows))
+    verdict(desk45([0, 0, 0, 0], (0, -1080, 1920, 1080), tall) == [tile45],
+            "a hidden bar, parked off its screen, claims nothing")
+    verdict(("omarchy-bar", 0, 0, 1920, 1080, 0) in desk45(None, (0, 0, 1920, 1080), tall),
+            "an unreported reserved edge is not read as zero: the claim stands")
+    verdict(("omarchy-bar", 0, 0, 1920, 26, 0) in desk45([0, 26, 0, 0], (0, 0, 1920, 26), tall),
+            "a bar that is only a strip is left as it is")
+    verdict(desk45([0, 26, 0, 0], (0, 0, 1920, 26), tall, dock=(0, 873, 1920, 207))[-1] == tile45,
+            "the dock's surface takes nothing from the tile under it")
+
     # A window hidden behind a fullscreen one claims no tube, or a float among them
     # punches a bent hole through the picture. One allowed over fullscreen keeps it.
     (SB / "monitors.json").write_text(json.dumps(desk))

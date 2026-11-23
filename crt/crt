@@ -635,7 +635,11 @@ MAX_TUBES = 24     # the geometry's own budget; test/probe-snapshot-parity holds
 # The screenshot freeze must NOT go on this list. A capture includes the warp, so
 # hyprpicker's frozen frame is already bent, and it only looks right because its
 # flat claim draws it unbent again. Unclaimed it would be bent twice.
-UNCLAIMED_LAYERS = {"omarchy-notifications"}
+#
+# The dock is here because it stays mapped while hidden, and nothing Hyprland reports
+# tells a hidden one from a shown one. Claimed, it kept a 207 px strip of the tile
+# beneath it flat for a dock nobody could see. Shown, it bends with that tile.
+UNCLAIMED_LAYERS = {"omarchy-notifications", "omarchy-dock"}
 
 
 def geometry_program():
@@ -659,12 +663,45 @@ def geometry_program():
 _GEOMETRY_PROGRAM = None
 
 
-def claimed_layers(layers):
-    """`hyprctl layers` without the surfaces in UNCLAIMED_LAYERS."""
+def bar_strips(surface, mon):
+    """What the bar paints, out of what its surface spans.
+
+    From Omarchy 4.5 the bar's surface covers its whole screen, clear past the strip,
+    and reserves only the strip's edge. Claimed whole it owned every pixel, flat, and
+    no tile on the monitor could bow. Nothing reserved means a hidden bar, which paints
+    nothing. A reserved edge that was not reported is unknown, and the claim stands.
+    """
+    edges, scale = mon.get("reserved"), mon.get("scale")
+    if not (isinstance(edges, list) and len(edges) == 4 and scale
+            and all(type(e) in (int, float) for e in edges)):
+        return [surface]
+    w, h = mon["width"] / scale, mon["height"] / scale
+    if mon.get("transform", 0) % 2:
+        w, h = h, w
+    x, y, sw, sh = (surface[k] for k in "xywh")
+    if sw < w * 0.95 or sh < h * 0.95:
+        return [surface]
+    left, top, right, bottom = edges
+    strips = [(x, y, left, sh), (x, y, sw, top),
+              (x + sw - right, y, right, sh), (x, y + sh - bottom, sw, bottom)]
+    return [{**surface, "x": a, "y": b, "w": c, "h": d} for a, b, c, d in strips if c > 0 and d > 0]
+
+
+def claimed_layers(layers, mons):
+    """`hyprctl layers` without UNCLAIMED_LAYERS, and with the bar cut to its strip."""
     if not isinstance(layers, dict):
         return layers
+    by_name = {m["name"]: m for m in mons}
+
+    def claims(mon, s):
+        if s.get("namespace") in UNCLAIMED_LAYERS:
+            return []
+        if s.get("namespace") == "omarchy-bar" and mon in by_name:
+            return bar_strips(s, by_name[mon])
+        return [s]
+
     return {mon: {**doc, "levels": {
-                lvl: [s for s in surfaces if s.get("namespace") not in UNCLAIMED_LAYERS]
+                lvl: [c for s in surfaces for c in claims(mon, s)]
                 for lvl, surfaces in doc.get("levels", {}).items()}}
             for mon, doc in layers.items()}
 
@@ -716,7 +753,7 @@ def tube_rows():
     clients = framed_clients(unhidden_clients(clients))
     if clients is None:
         return None
-    layers = claimed_layers(hypr_query("layers"))
+    layers = claimed_layers(hypr_query("layers"), mons)
     # On stdin, because window titles are any app's to choose and an argument has a limit.
     r = subprocess.run(
         ["jq", "-c", ". as {m: $m, c: $c, l: $l} | " + program],
