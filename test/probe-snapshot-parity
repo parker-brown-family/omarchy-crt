@@ -39,11 +39,13 @@ case "$1" in
   monitors) cat "{SB}/monitors.json" ;;
   clients)  cat "{SB}/clients.json" ;;
   layers)   cat "{SB}/layers.json" ;;
+  version)  cat "{SB}/version.json" ;;
   getprop)  jq --arg p "$3" \'{{($p): .[$p]}}\' "{SB}/props.json" ;;
 esac
 """)
 stub.chmod(0o755)
 (SB / "props.json").write_text(json.dumps({"border_size": 0, "decorate": True}))
+(SB / "version.json").write_text(json.dumps({"version": "0.56.2"}))    # what the geometry was written for
 os.environ.update(PATH=f"{SB / 'bin'}:{os.environ['PATH']}", HOME=str(SB),
                   XDG_STATE_HOME=str(SB / "state"))
 os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)    # the hyprctl path, on purpose
@@ -198,6 +200,7 @@ try:
     (SB / "clients.json").write_text(json.dumps(tile))
     bare = crt.td_tubes_block((), True)
     verdict(over("omarchy-notifications") == bare, "a toast leaves the tiles exactly as they were")
+    verdict(over("voxtype-osd") == bare, "and so does the dictation display")
     frozen = over("hyprpicker")
     verdict(frozen != bare and "// hyprpicker" in frozen, "the screenshot freeze keeps its flat claim")
 
@@ -239,6 +242,36 @@ try:
             "a bar that is only a strip is left as it is")
     verdict(desk45([0, 26, 0, 0], (0, 0, 1920, 26), tall, dock=(0, 873, 1920, 207))[-1] == tile45,
             "the dock's surface takes nothing from the tile under it")
+
+    # Hyprland 0.57 runs the screen shader on the upright picture and turns it afterwards;
+    # 0.56 ran it on the sideways one. Rects for the wrong one bend every tile on a
+    # turned monitor through a region it is not in (2026-12-15).
+    def stacked(version, transform):
+        """Two tiles, the upper one taller, on a 1080x1920 monitor standing at x = 1600."""
+        (SB / "version.json").write_text(json.dumps(version))
+        w, h = (1920, 1080) if transform % 2 else (1080, 1920)
+        m = monitor(0, "A", w, h, x=1600, transform=transform, focused=True)
+        m["reserved"] = [0, 26, 0, 0]
+        (SB / "monitors.json").write_text(json.dumps([m]))
+        (SB / "clients.json").write_text(json.dumps([client(1, 1612, 38, 1000, 1128, cls="upper"),
+                                                     client(2, 1612, 1180, 1000, 728, cls="lower")]))
+        (SB / "layers.json").write_text(json.dumps(
+            {"A": {"levels": {"2": [layer(1600, 0, 1080, 26, "omarchy-bar")]}}}))
+        rows = crt.tube_rows()
+        return rows if rows is None else {r["class"]: (r["x"], r["y"], r["w"], r["h"]) for r in rows}
+
+    upright = {"omarchy-bar": (0, 0, 1080, 26), "upper": (12, 38, 1000, 1128), "lower": (12, 1180, 1000, 728)}
+    for tf in range(8):
+        got = stacked({"version": "0.57.2"}, tf)
+        verdict(got == upright, f"Hyprland 0.57, transform {tf}: rects are where the windows are", str(got))
+    verdict(stacked({"version": "0.58.0"}, 3) == upright and stacked({"version": "1.0.0"}, 3) == upright,
+            "and on the versions after it")
+    got = stacked({"version": "0.56.2"}, 3)
+    verdict(got == {"omarchy-bar": (1894, 0, 26, 1080), "upper": (754, 12, 1128, 1000), "lower": (12, 12, 728, 1000)},
+            "Hyprland 0.56 still gets them sideways", str(got))
+    verdict(stacked({}, 3) is None, "a turned monitor and no version is unknown, not a guess")
+    verdict(stacked({}, 0) == upright, "and an unturned one never needs the version")
+    (SB / "version.json").write_text(json.dumps({"version": "0.56.2"}))
 
     # A window hidden behind a fullscreen one claims no tube, or a float among them
     # punches a bent hole through the picture. One allowed over fullscreen keeps it.

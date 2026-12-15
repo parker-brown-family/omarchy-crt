@@ -63,6 +63,7 @@ export SHADER_STATE="$SANDBOX/screen_shader"
 export TD_TUBES_STATE="$SANDBOX/td-tubes-active"
 export DAMAGE_STATE="$SANDBOX/damage_tracking"
 export PLUGIN_REFUSE="$SANDBOX/plugin-refuse"
+export KEYWORD_REFUSAL="$SANDBOX/keyword-refusal"
 export SYSTEMCTL_LOG="$SANDBOX/systemctl.log"
 : >"$SHADER_STATE"
 echo inactive >"$TD_TUBES_STATE"
@@ -91,8 +92,15 @@ case "$1" in
     if [[ "$2" == "debug:damage_tracking" ]]; then echo "int: $(cat "$DAMAGE_STATE")"
     else echo "str: $(cat "$SHADER_STATE")"; echo "set: true"; fi ;;
   keyword)
+    # Hyprland with a Lua config refuses this, in words that changed once already.
+    if [[ -s "$KEYWORD_REFUSAL" ]]; then cat "$KEYWORD_REFUSAL"; exit 0; fi
     [[ "$2" == "decoration:screen_shader" ]]  && printf '%s' "$3" >"$SHADER_STATE"
-    [[ "$2" == "debug:damage_tracking" ]]     && printf '%s' "$3" >"$DAMAGE_STATE" ;;
+    [[ "$2" == "debug:damage_tracking" ]]     && printf '%s' "$3" >"$DAMAGE_STATE"
+    echo ok ;;
+  eval)
+    [[ "$2" =~ screen_shader\ =\ \"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}" >"$SHADER_STATE"
+    [[ "$2" =~ damage_tracking\ =\ ([0-9]) ]]     && printf '%s' "${BASH_REMATCH[1]}" >"$DAMAGE_STATE"
+    echo ok ;;
 esac
 exit 0
 STUB
@@ -1276,6 +1284,28 @@ if command -v g++ >/dev/null && command -v glslangValidator >/dev/null; then
 else
   echo "  note g++ or glslangValidator missing, so the shader translation went unchecked"
 fi
+
+# Hyprland dropped `hyprctl keyword` for Lua configs, then dropped the command, and the
+# reply changed with it. Read as success, the glass stays bound to the layout of the last
+# reload and the power switch does nothing (2026-12-15, Hyprland 0.57.2).
+echo "a Hyprland that refuses keyword, in any words"
+"$CRT" install >/dev/null 2>&1
+for words in "keyword can't work with non-legacy parsers. Use eval." "unknown request" "words nobody has written yet"; do
+  echo "$words" >"$KEYWORD_REFUSAL"
+  echo elsewhere >"$SHADER_STATE"; echo 9 >"$DAMAGE_STATE"
+  "$CRT" on >/dev/null 2>&1
+  check "'$words': on binds the glass" \
+    "$(grep -cE '/omarchy/crt/crt-glass(-[ab])?\.frag$' "$SHADER_STATE")" "1"
+  check "  and sets the damage tier" "$([[ $(cat "$DAMAGE_STATE") == 9 ]] && echo unset || echo set)" "set"
+  "$CRT" off >/dev/null 2>&1
+  check "  and off unbinds it" "$(cat "$SHADER_STATE")" "$XDG_STATE_HOME/omarchy/crt/passthrough.frag"
+  ln -sfn "$FAKEPLUG" "$PLUGDIR/brownfamilysports.crt"
+  "$FCRT" install >/dev/null 2>&1
+  printf '%s' "$XDG_STATE_HOME/omarchy/crt/crt-glass-a.frag" >"$SHADER_STATE"
+  rm -f "$PLUGDIR/brownfamilysports.crt"
+  "$GUARDF" check >/dev/null 2>&1
+  check "  and removing the plugin unbinds it" "$(cat "$SHADER_STATE")" "$XDG_STATE_HOME/omarchy/crt/passthrough.frag"
+done
 
 echo
 echo "  $PASS passed, $FAIL failed"

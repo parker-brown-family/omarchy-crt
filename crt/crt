@@ -567,18 +567,29 @@ def hypr_query(what):
 _KEYWORD_RETIRED = False
 
 
-def set_shader(path):
-    """Hyprland 0.56's Lua config retired `hyprctl keyword` — and it fails
-    SOFTLY, printing a line and changing nothing, so a redirect to /dev/null
-    reads as success. Try keyword for older builds, detect the refusal in its
-    output, and drive hl.config through eval where the config is Lua."""
+def set_option(section, key, value, lua=None):
+    """Set one live Hyprland option, through whichever command this Hyprland has.
+
+    A Lua config retired `hyprctl keyword`, and it fails SOFTLY: exit 0, a line of
+    text, nothing changed. The words are not ours to rely on. 0.56 said "can't work
+    with non-legacy parsers", 0.57 says "unknown request", and looking for the first
+    left the glass bound to an old layout under the second. So only "ok" is success,
+    and anything else goes through eval.
+    """
     global _KEYWORD_RETIRED
     if not _KEYWORD_RETIRED:
-        out = hyprctl("keyword", "decoration:screen_shader", str(path))
-        _KEYWORD_RETIRED = out is not None and "non-legacy" in out
-        if not _KEYWORD_RETIRED:
+        out = hyprctl("keyword", f"{section}:{key}", str(value))
+        if out is None or out.strip() == "ok":
             return
-    hyprctl("eval", f'hl.config({{ decoration = {{ screen_shader = "{path}" }} }})')
+        _KEYWORD_RETIRED = bool(out.strip())
+    out = hyprctl("eval", f"hl.config({{ {section} = {{ {key} = {value if lua is None else lua} }} }})")
+    if (out or "").strip() != "ok":
+        print(f"crt: Hyprland did not take {section}:{key}: {(out or 'no answer').strip()[:160]}",
+              file=sys.stderr, flush=True)
+
+
+def set_shader(path):
+    set_option("decoration", "screen_shader", path, lua=f'"{path}"')
 
 
 def write_passthrough():
@@ -639,7 +650,10 @@ MAX_TUBES = 24     # the geometry's own budget; test/probe-snapshot-parity holds
 # The dock is here because it stays mapped while hidden, and nothing Hyprland reports
 # tells a hidden one from a shown one. Claimed, it kept a 207 px strip of the tile
 # beneath it flat for a dock nobody could see. Shown, it bends with that tile.
-UNCLAIMED_LAYERS = {"omarchy-notifications", "omarchy-dock"}
+#
+# Voxtype's dictation display is a toast in this sense: a whole-monitor host for one
+# small card, and every tile went flat for as long as someone was talking.
+UNCLAIMED_LAYERS = {"omarchy-notifications", "omarchy-dock", "voxtype-osd"}
 
 
 def geometry_program():
@@ -744,6 +758,26 @@ def framed_clients(clients):
     return framed
 
 
+def shader_mons(mons):
+    """The monitors as the screen shader sees them, or None when that is unknown.
+
+    The geometry turns every rect into a rotated monitor's own sideways buffer, which
+    is where the shader ran up to Hyprland 0.56. From 0.57 it runs on the upright picture
+    and Hyprland turns the result, so the rects must stay as the windows are laid out:
+    a monitor of the upright size, with no rotation left to apply.
+    """
+    if not any(m.get("transform") for m in mons):
+        return mons
+    v = hypr_query("version")
+    n = re.match(r"v?(\d+)\.(\d+)", str(v.get("version"))) if isinstance(v, dict) else None
+    if n is None:
+        return None
+    if (int(n[1]), int(n[2])) < (0, 57):
+        return mons
+    return [{**m, "transform": 0, **({"width": m["height"], "height": m["width"]}
+                                     if m.get("transform", 0) % 2 else {})} for m in mons]
+
+
 def tube_rows():
     """Every surface that gets a tube, as dicts, or None when it cannot be known."""
     program = geometry_program()
@@ -754,6 +788,9 @@ def tube_rows():
     if clients is None:
         return None
     layers = claimed_layers(hypr_query("layers"), mons)
+    mons = shader_mons(mons)
+    if mons is None:
+        return None
     # On stdin, because window titles are any app's to choose and an argument has a limit.
     r = subprocess.run(
         ["jq", "-c", ". as {m: $m, c: $c, l: $l} | " + program],
@@ -1633,13 +1670,8 @@ def preconditions(animated, tube_count, force=False):
     # these at runtime and the cache would not know.
     if not force and _PRECOND["damage"] == want_damage and _PRECOND["cursor"] == want_cursor:
         return
-    out = hyprctl("keyword", "debug:damage_tracking", want_damage)
-    legacy_gone = out is not None and "non-legacy" in out
-    if legacy_gone:
-        hyprctl("eval", f"hl.config({{ debug = {{ damage_tracking = {want_damage} }} }})")
-        hyprctl("eval", f"hl.config({{ cursor = {{ no_hardware_cursors = {want_cursor} }} }})")
-    else:
-        hyprctl("keyword", "cursor:no_hardware_cursors", want_cursor)
+    set_option("debug", "damage_tracking", want_damage)
+    set_option("cursor", "no_hardware_cursors", want_cursor)
     _PRECOND["damage"], _PRECOND["cursor"] = want_damage, want_cursor
 
 
@@ -1987,7 +2019,8 @@ _unbind() {{
   esac
   out=$(hyprctl keyword decoration:screen_shader "$_pass" 2>/dev/null)
   case "$out" in
-    *non-legacy*)
+    ok*) ;;
+    *)
       hyprctl eval "hl.config({{ decoration = {{ screen_shader = \\"$_pass\\" }} }})" \\
         >/dev/null 2>&1 ;;
   esac
