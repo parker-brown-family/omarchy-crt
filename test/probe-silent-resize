@@ -95,6 +95,8 @@ case "$1" in
   layers)   echo '{{}}' ;;
   configerrors) echo "no errors" ;;
   getoption) echo "int: 2"; echo "set: true" ;;
+  keyword) if [[ -e "{SB}/refuse" ]]; then echo "unknown request"; else echo ok; fi ;;
+  eval)    if [[ -e "{SB}/refuse" ]]; then echo "error: not now"; else echo ok; fi ;;
 esac
 exit 0
 """)
@@ -222,6 +224,29 @@ try:
     verdict(applies == 1, f"and flattens the glass once, not twice (got {applies})")
     if os.environ.get("CRT_PROBE_VERBOSE"):
         print("".join(out))
+
+    # Two failures that pass. The rects have already been seen when the build fails, so
+    # nothing else would ever ask again and the glass would keep the old layout.
+    proc, out, ready = watch()
+    for text, broken in (("Hyprland refusing the shader", SB / "refuse"),
+                         ("a layout nobody could read", None)):
+        before = rects()
+        if broken:
+            broken.touch()
+        else:
+            MON[0]["transform"] = 1       # and the stub has no version to give
+            (SB / "monitors.json").write_text(json.dumps(MON))
+        mark = len(out)
+        layout(500 if broken else 700)
+        failed = wait_for(lambda: any("trying again" in ln for ln in out[mark:]), 3)
+        if broken:
+            broken.unlink()
+        else:
+            MON[0]["transform"] = 0
+            (SB / "monitors.json").write_text(json.dumps(MON))
+        healed = wait_for(lambda: any("<- retry" in ln for ln in out[mark:]), 5)
+        verdict(failed and healed and rects() != before, f"{text} is tried again until it lands")
+    stop(proc)
 
     # A fatal build. The template going away is what `die()` looks like from
     # here; a watch that swallows it exits 0 and systemd never brings it back.

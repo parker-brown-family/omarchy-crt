@@ -63,7 +63,7 @@ export SHADER_STATE="$SANDBOX/screen_shader"
 export TD_TUBES_STATE="$SANDBOX/td-tubes-active"
 export DAMAGE_STATE="$SANDBOX/damage_tracking"
 export PLUGIN_REFUSE="$SANDBOX/plugin-refuse"
-export KEYWORD_REFUSAL="$SANDBOX/keyword-refusal"
+export KEYWORD_REFUSAL="$SANDBOX/keyword-refusal" EVAL_REFUSAL="$SANDBOX/eval-refusal"
 export SYSTEMCTL_LOG="$SANDBOX/systemctl.log"
 : >"$SHADER_STATE"
 echo inactive >"$TD_TUBES_STATE"
@@ -98,6 +98,7 @@ case "$1" in
     [[ "$2" == "debug:damage_tracking" ]]     && printf '%s' "$3" >"$DAMAGE_STATE"
     echo ok ;;
   eval)
+    if [[ -s "$EVAL_REFUSAL" ]]; then cat "$EVAL_REFUSAL"; exit 0; fi
     [[ "$2" =~ screen_shader\ =\ \"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[1]}" >"$SHADER_STATE"
     [[ "$2" =~ damage_tracking\ =\ ([0-9]) ]]     && printf '%s' "${BASH_REMATCH[1]}" >"$DAMAGE_STATE"
     echo ok ;;
@@ -1306,6 +1307,68 @@ for words in "keyword can't work with non-legacy parsers. Use eval." "unknown re
   "$GUARDF" check >/dev/null 2>&1
   check "  and removing the plugin unbinds it" "$(cat "$SHADER_STATE")" "$XDG_STATE_HOME/omarchy/crt/passthrough.frag"
 done
+
+# Removal has one chance to leave something behind that can finish the job.
+ln -sfn "$FAKEPLUG" "$PLUGDIR/brownfamilysports.crt"
+"$FCRT" install >/dev/null 2>&1
+printf '%s' "$XDG_STATE_HOME/omarchy/crt/crt-glass-a.frag" >"$SHADER_STATE"
+rm -f "$PLUGDIR/brownfamilysports.crt"
+echo "error: not now" >"$EVAL_REFUSAL"
+"$GUARDF" run toggle >/dev/null 2>&1
+check "glass that will not unbind keeps the guard and the hook that retry it" \
+  "$([[ -f $GUARDF && -f $HOOK && -f $LUAF ]] && echo y || echo n)" "y"
+rm -f "$EVAL_REFUSAL"
+"$GUARDF" run toggle >/dev/null 2>&1
+check "and the next try unbinds it and finishes" \
+  "$(cat "$SHADER_STATE") $([[ -f $GUARDF || -f $HOOK || -f $LUAF ]] && echo left || echo clean)" \
+  "$XDG_STATE_HOME/omarchy/crt/passthrough.frag clean"
+rm -f "$KEYWORD_REFUSAL"
+
+# An update runs nothing of ours, so the guard from the last version is still there.
+ln -sfn "$FAKEPLUG" "$PLUGDIR/brownfamilysports.crt"
+"$FCRT" install >/dev/null 2>&1
+cp "$GUARDF" "$SANDBOX/guard.now"
+echo "# from an older version" >>"$GUARDF"
+"$FCRT" off >/dev/null 2>&1
+check "an older guard is brought up to this version" "$(cmp -s "$GUARDF" "$SANDBOX/guard.now" && echo y || echo n)" "y"
+echo "# from an older version" >>"$GUARDF"
+"$CRT" off >/dev/null 2>&1
+check "but a copy run from elsewhere leaves it alone" "$(tail -1 "$GUARDF")" "# from an older version"
+"$FCRT" on >/dev/null 2>&1
+
+# What the caches remember has to be what Hyprland took, and a path may hold anything.
+cat >"$SANDBOX/memory.py" <<'PY'
+import importlib.machinery, importlib.util, subprocess, sys, shutil
+l = importlib.machinery.SourceFileLoader("crt", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("crt", l)); l.exec_module(m)
+def say(ok, text): print("ok" if ok else "bad", text)
+calls, reply = [], ["error"]
+m.hyprctl = lambda *a: calls.append(a) or ("str: /x" if a[0] == "getoption" else reply[0])
+m.preconditions(False, 2)
+n = len(calls); m.preconditions(False, 2)
+say(len(calls) > n, "a refused setting is asked for again")
+reply[0] = "ok"; m.preconditions(False, 2)
+n = len(calls); m.preconditions(False, 2)
+say(len(calls) == n, "a setting Hyprland took is not")
+m.STATE.mkdir(parents=True, exist_ok=True)
+built = m.STATE / "built"; built.write_text("x")
+reply[0] = "error"
+say(m.swap_in(built) is False and m._LIVE_SLOT is None, "a refused swap is not remembered as live")
+reply[0] = "ok"
+say(m.swap_in(built) is True and m._LIVE_SLOT in map(str, m.SLOTS), "a swap that took is")
+odd = '/tmp/a"b\\beta\n/é.frag'
+if shutil.which("lua"):
+    out = subprocess.run(["lua", "-e", f"io.write({m.lua_str(odd)})"], capture_output=True, text=True).stdout
+    say(out == odd, "a path with quotes and backslashes reaches Lua intact")
+else:
+    print("note lua missing, so the quoting went unchecked")
+PY
+while read -r verdict text; do
+  case "$verdict" in
+    note) echo "  note $text" ;;
+    *) check "$text" "$verdict" "ok" ;;
+  esac
+done < <(python3 "$SANDBOX/memory.py" "$REPO/crt/crt" 2>"$SANDBOX/memory.err" || echo "bad memory.py died: $(tail -1 "$SANDBOX/memory.err")")
 
 echo
 echo "  $PASS passed, $FAIL failed"
