@@ -123,6 +123,8 @@ It loads into the running session only, and nothing goes in your config, so a re
 
 It runs inside Hyprland, so a bug can take your session down. It is built against one Hyprland commit and refuses a different one. That check can't see a change in a library Hyprland depends on, so run `native/build` again after any Hyprland or dependency update. It isn't part of the Omarchy plugin install.
 
+It does not build on Hyprland 0.57 yet, which Omarchy 4.6 brings ([issue 14](https://github.com/parker-brown-family/omarchy-crt/issues/14)). The CRT itself works there without it.
+
 Building it needs the Hyprland headers (`pkg-config hyprland`) and g++. The plugin is built on your machine from the source here, and no binary ships in this repository. Hyprland runs it with your full user permissions, unsandboxed, so read `native/crt-pass.cpp` before you load it.
 
 ## How it works, and the two things worth knowing
@@ -277,7 +279,9 @@ checks the plugin is still there and is still this plugin — the unit through
 systemd's own `ExecCondition=`, the theme hook as its first line. When the
 plugin is decisively gone, or a different plugin has taken its pathname, the
 guard removes every registration this plugin made, itself included, and refuses
-to run. A pathname recreated later by something else is never executed.
+to run. A pathname recreated later by something else is never executed. If
+Hyprland will not take the glass off, the guard leaves everything in place and
+tries again at the next hotkey press, theme switch or login.
 
 The native pass is the one thing the guard cannot reach straight away, because it
 draws from inside Hyprland and nothing of ours runs at removal. If you remove the

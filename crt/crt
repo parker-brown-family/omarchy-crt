@@ -529,9 +529,20 @@ def publish(st, text):
 
 
 def hyprctl(*args):
+    """Hyprland's reply, "" when it gave none in time, None when there is no hyprctl."""
     if not shutil.which("hyprctl"):
         return None
-    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout
+    try:
+        return subprocess.run(["hyprctl", *args], capture_output=True, text=True,
+                              timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def lua_str(value):
+    """A Lua string literal. A path may hold a quote or a backslash, and unescaped
+    either one breaks the expression or names a different file."""
+    return '"' + re.sub(r'[\\"\x00-\x1f]', lambda m: f"\\{ord(m[0]):03d}", str(value)) + '"'
 
 
 def hypr_query(what):
@@ -574,22 +585,25 @@ def set_option(section, key, value, lua=None):
     text, nothing changed. The words are not ours to rely on. 0.56 said "can't work
     with non-legacy parsers", 0.57 says "unknown request", and looking for the first
     left the glass bound to an old layout under the second. So only "ok" is success,
-    and anything else goes through eval.
+    and anything else goes through eval. True once Hyprland has it: a caller that
+    remembers what it set must not remember a refusal.
     """
     global _KEYWORD_RETIRED
     if not _KEYWORD_RETIRED:
         out = hyprctl("keyword", f"{section}:{key}", str(value))
         if out is None or out.strip() == "ok":
-            return
+            return True
         _KEYWORD_RETIRED = bool(out.strip())
     out = hyprctl("eval", f"hl.config({{ {section} = {{ {key} = {value if lua is None else lua} }} }})")
-    if (out or "").strip() != "ok":
-        print(f"crt: Hyprland did not take {section}:{key}: {(out or 'no answer').strip()[:160]}",
-              file=sys.stderr, flush=True)
+    if (out or "").strip() == "ok":
+        return True
+    print(f"crt: Hyprland did not take {section}:{key}: {(out or 'no answer').strip()[:160]}",
+          file=sys.stderr, flush=True)
+    return False
 
 
 def set_shader(path):
-    set_option("decoration", "screen_shader", path, lua=f'"{path}"')
+    return set_option("decoration", "screen_shader", path, lua=lua_str(path))
 
 
 def write_passthrough():
@@ -923,6 +937,7 @@ def tubes_once():
 
 def tubes_watch():
     """Follow the compositor and keep the rects true until interrupted."""
+    refresh_guard()
     if native_active():
         print("crt: the native pass owns the glass, so there is nothing to watch", flush=True)
         return
@@ -985,23 +1000,30 @@ def tubes_watch():
         (snapshot + compile + swap) on each was the jank. glslangValidator is
         skipped here (validate=False): the block is machine-generated with a
         test-covered structure, and it costs ~110 ms an event. Startup
-        validates once."""
+        validates once.
+
+        True when the glass matches the layout. False means nobody could say what the
+        layout is, or Hyprland did not take the shader, and the loop asks again: the
+        rects it has already seen will not raise a second event by themselves."""
         nonlocal last
         stw = load()
         block = td_tubes_block(stw.get("passthrough", []),
                                stw.get("quietUnfocused", True))
         if block is None:
-            return
+            return False
         key = block_key(block)
         if key == last:
             if os.environ.get("CRT_WATCH_DEBUG"):
                 print(f"crt: (no change)  <- {why}", flush=True)
-            return
-        last = key
+            return True
+        last = None
         write_tubes(block)
-        apply(stw, validate=validate)
+        if not apply(stw, validate=validate):
+            return False
+        last = key
         n = re.search(r"#define TUBE_COUNT\s+(\d+)", block)
         print(f"crt: {n.group(1) if n else '?'} tube(s)  <- {why}", flush=True)
+        return True
 
     # At login both watchers start together, and only one of them may own the
     # screen shader. Parked before the first build, so td-tubes' own exit (it
@@ -1055,9 +1077,23 @@ def tubes_watch():
     deadline = None
     banner_pending = False
     why = "burst"
+    RETRY, RETRY_MAX = 1.0, 30.0
+    retry = RETRY
+
+    def settle(built):
+        """After a build: done, or due again later. An event still gets in sooner."""
+        nonlocal dirty, first_pending, deadline, why, retry
+        if built:
+            retry = RETRY
+            return
+        print(f"crt: the glass is behind the layout, trying again in {retry:.0f} s", flush=True)
+        dirty, why = True, "retry"
+        first_pending = deadline = _time.monotonic() + retry
+        retry = min(retry * 2, RETRY_MAX)
+
     try:
         s.connect(str(sock_path))     # before the build, so nothing it takes is missed
-        build("start", validate=True)
+        settle(build("start", validate=True))
         while True:
             now = _time.monotonic()
             timeout = max(0.0, next_poll - now)
@@ -1143,7 +1179,7 @@ def tubes_watch():
                 # event-driven build already drew.
                 r = rects()
                 seen_rects = seen_rects if r is None else r
-                build(why)
+                settle(build(why))
                 last_build = _time.monotonic()
                 if banner_pending:
                     banner_pending = False
@@ -1565,6 +1601,25 @@ def start_watcher():
               "`crt tubes watch`")
 
 
+def refresh_guard():
+    """Bring an older guard up to this version, if it is ours and guards this checkout.
+
+    An update replaces the plugin and runs nothing, so the guard that takes the glass
+    down at removal would stay the one written at install, for a Hyprland long gone.
+    A copy run from somewhere else must not point the guard at itself.
+    """
+    if not GUARD.is_file() or GUARD.is_symlink():
+        return
+    try:
+        text = GUARD.read_text()
+    except OSError:
+        return
+    want = guard_text()
+    root = f"\n_root={shlex.quote(str(registered_root()))}\n"
+    if text != want and root in text and is_ours(GUARD, text):
+        claim(GUARD, want, 0o755)
+
+
 def refresh_crt_lua():
     """Bring an older crt.lua up to the switch, if it is ours.
 
@@ -1594,6 +1649,7 @@ def power(on):
     # asked to move. A bool cannot fail to compile, which is the only thing
     # the other order protects against.
     save(st)
+    refresh_guard()
     refresh_crt_lua()
     if native_active():
         apply(st)       # the pass reads the switch from knobs.txt; there is no watch to move
@@ -1670,9 +1726,10 @@ def preconditions(animated, tube_count, force=False):
     # these at runtime and the cache would not know.
     if not force and _PRECOND["damage"] == want_damage and _PRECOND["cursor"] == want_cursor:
         return
-    set_option("debug", "damage_tracking", want_damage)
-    set_option("cursor", "no_hardware_cursors", want_cursor)
-    _PRECOND["damage"], _PRECOND["cursor"] = want_damage, want_cursor
+    damage = set_option("debug", "damage_tracking", want_damage)
+    cursor = set_option("cursor", "no_hardware_cursors", want_cursor)
+    _PRECOND["damage"] = want_damage if damage else None
+    _PRECOND["cursor"] = want_cursor if cursor else None
 
 
 def swap_in(built):
@@ -1691,15 +1748,16 @@ def swap_in(built):
     Which slot is live is tracked in memory rather than queried, because the
     getoption round trip is contended against a tier-0 redraw like every other.
     The first swap of a session asks Hyprland once; after that we know, because
-    we are the only writer.
+    we are the only writer. After a refusal we do not know, so the next swap asks.
     """
     global _LIVE_SLOT
     if _LIVE_SLOT is None:
         _LIVE_SLOT = live_shader()
     slot = SLOTS[1] if _LIVE_SLOT == str(SLOTS[0]) else SLOTS[0]
     slot.write_bytes(built.read_bytes())
-    set_shader(slot)
-    _LIVE_SLOT = str(slot)
+    took = set_shader(slot)
+    _LIVE_SLOT = str(slot) if took else None
+    return took
 
 
 def _tube_rows(block):
@@ -1753,14 +1811,18 @@ def block_key(block):
 
 
 def apply(st, validate=True):
+    """Render the glass and show it. False when Hyprland did not take the shader.
+
+    A refused precondition is not counted: it is not cached either, so the next build
+    states it again, and a retry that recompiled the glass for it would stall the desktop."""
     write_passthrough()
     out = render(st, validate=validate)
     if native_active():
         publish_native(st)
-        return
+        return True
     if not shutil.which("hyprctl"):
         print(f"wrote {out} — applies at next login (hyprctl not found)")
-        return
+        return True
     # Re-setting the same path is a no-op, so drop and re-set to force a
     # recompile of the file we just changed. The clock state is read from the
     # RENDERED shader, not the stored flag, so the damage tier always follows
@@ -1771,10 +1833,7 @@ def apply(st, validate=True):
     clock_on = bool(anim and anim.group(1) == "1") and st["on"]
     tubes = int(n.group(1)) if (n and st["on"]) else 0
     preconditions(clock_on, tubes)
-    if st["on"]:
-        swap_in(out)
-    else:
-        set_shader(PASSTHROUGH)
+    took = swap_in(out) if st["on"] else set_shader(PASSTHROUGH)
     # Assert-set-assert. Around a config reload, Hyprland can reset the
     # preconditions AFTER the first assertion has landed but before (or as)
     # the shader compiles — the compile then sees the wrong damage tier and
@@ -1812,6 +1871,7 @@ def apply(st, validate=True):
         errs = (hyprctl("configerrors") or "").strip()
         if errs and "no errors" not in errs:
             print(errs, file=sys.stderr)
+    return took
 
 
 # -------------------------------------------------------------------- install
@@ -1997,33 +2057,37 @@ _lua={q(str(CRT_LUA))}
 _hyprland={q(str(HYPRLAND_LUA))}
 _require={q(REQUIRE)}
 _pass={q(str(PASSTHROUGH))}
+_pass_lua={q(lua_str(PASSTHROUGH))}
 _state={q(str(STATE))}
 _self={q(str(GUARD))}
 _wants={q(str(UNIT.parent / "graphical-session.target.wants" / UNIT.name))}
 
 _owned() {{ [ -f "$1" ] && [ ! -L "$1" ] && grep -qF -- "$_mark" "$1"; }}
 
+# A compositor that has stopped answering must not hang a theme switch.
+_hypr() {{ timeout 10 hyprctl "$@"; }}
+
 # Put the live compositor back to a shader that is not ours. Without this the
 # glass survives on screen until the next Hyprland reload, on a desktop whose
 # owner has just removed the plugin. Only ever touched when what is bound right
 # now is one of our own files: after removal the shader may belong to whatever
-# moved in, and that is not ours to reset.
+# moved in, and that is not ours to reset. Status 1 means the glass may still be
+# bound, so the caller must leave something behind to try again.
 _unbind() {{
   command -v hyprctl >/dev/null 2>&1 || return 0
   [ -f "$_pass" ] || return 0
   local live out
-  live=$(hyprctl getoption decoration:screen_shader 2>/dev/null | sed -n 's/^str: //p')
+  live=$(_hypr getoption decoration:screen_shader 2>/dev/null)
+  [ "$?" -ne 124 ] || return 1
+  live=$(printf '%s\\n' "$live" | sed -n 's/^str: //p')
   case "$live" in
     "$_state"/*) ;;
     *) return 0 ;;
   esac
-  out=$(hyprctl keyword decoration:screen_shader "$_pass" 2>/dev/null)
-  case "$out" in
-    ok*) ;;
-    *)
-      hyprctl eval "hl.config({{ decoration = {{ screen_shader = \\"$_pass\\" }} }})" \\
-        >/dev/null 2>&1 ;;
-  esac
+  out=$(_hypr keyword decoration:screen_shader "$_pass" 2>/dev/null)
+  [ "$out" = ok ] && return 0
+  out=$(_hypr eval "hl.config({{ decoration = {{ screen_shader = $_pass_lua }} }})" 2>/dev/null)
+  [ "$out" = ok ]
 }}
 
 # The native pass draws from inside Hyprland, so it outlives the checkout until it
@@ -2052,8 +2116,8 @@ _unload() {{
     *) return 0 ;;
   esac
   command -v hyprctl >/dev/null 2>&1 || return 1
-  HYPRLAND_INSTANCE_SIGNATURE="$sig" hyprctl plugin unload "$so" >/dev/null 2>&1
-  out=$(HYPRLAND_INSTANCE_SIGNATURE="$sig" hyprctl plugin list 2>/dev/null)
+  HYPRLAND_INSTANCE_SIGNATURE="$sig" _hypr plugin unload "$so" >/dev/null 2>&1
+  out=$(HYPRLAND_INSTANCE_SIGNATURE="$sig" _hypr plugin list 2>/dev/null)
   [ -n "$out" ] || return 1
   case "$out" in
     *crt-pass*) return 1 ;;
@@ -2080,12 +2144,16 @@ _gone() {{
 _disarm() {{
   local f tmp
   _unload || return 0
+  # The watcher goes before the glass, because it binds the glass.
+  if [ "${{1-}}" != check ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop crt-tubes.service >/dev/null 2>&1
+  fi
+  _unbind || return 0
   rm -f -- "$_wants"
   for f in "$_unit" "$_hook" "$_lua"; do
     _owned "$f" && rm -f -- "$f"
   done
   if [ "${{1-}}" != check ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl --user stop crt-tubes.service >/dev/null 2>&1
     systemctl --user daemon-reload >/dev/null 2>&1
   fi
   # That one line and no other. grep -vxF is whole-line and fixed-string, so
@@ -2099,7 +2167,6 @@ _disarm() {{
       rm -f -- "$tmp"
     fi
   fi
-  _unbind
   rm -f -- "$_state"/native/crt-pass*.so
   _owned "$_self" && rm -f -- "$_self"
   return 0
@@ -2200,19 +2267,19 @@ if flag then
   flag:close()
 end
 local off = false
-local knobs = io.open("{KNOBS}", "r")
+local knobs = io.open({lua_str(KNOBS)}, "r")
 if knobs then
   off = knobs:read("*a"):match('"on"%s*:%s*false') ~= nil
   knobs:close()
 end
-local frag = "{SHADER}"
+local frag = {lua_str(SHADER)}
 if native then
   hl.config({{ debug = {{ damage_tracking = 1 }}, render = {{ direct_scanout = 0 }} }})
 elseif off then
-  local plain = io.open("{PASSTHROUGH}", "r")
+  local plain = io.open({lua_str(PASSTHROUGH)}, "r")
   if plain then
     plain:close()
-    hl.config({{ decoration = {{ screen_shader = "{PASSTHROUGH}" }} }})
+    hl.config({{ decoration = {{ screen_shader = {lua_str(PASSTHROUGH)} }} }})
   end
 else
   local probe = io.open(frag, "r")
@@ -2229,9 +2296,9 @@ end
 
 -- {HOTKEY} switches the whole CRT off and on. It runs through the guard like
 -- every other registration, so once the plugin is gone the key does nothing.
-hl.bind("{HOTKEY}", hl.dsp.exec_cmd("{shlex.quote(str(GUARD))} run toggle"),
+hl.bind("{HOTKEY}", hl.dsp.exec_cmd({lua_str(shlex.quote(str(GUARD)) + " run toggle")}),
         {{ description = "Switch the CRT on or off" }})
-hl.bind("{HOTKEY_ALT}", hl.dsp.exec_cmd("{shlex.quote(str(GUARD))} run toggle"),
+hl.bind("{HOTKEY_ALT}", hl.dsp.exec_cmd({lua_str(shlex.quote(str(GUARD)) + " run toggle")}),
         {{ description = "Switch the CRT on or off" }})
 {END}
 """
