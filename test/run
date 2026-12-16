@@ -63,7 +63,7 @@ export SHADER_STATE="$SANDBOX/screen_shader"
 export TD_TUBES_STATE="$SANDBOX/td-tubes-active"
 export DAMAGE_STATE="$SANDBOX/damage_tracking"
 export PLUGIN_REFUSE="$SANDBOX/plugin-refuse"
-export KEYWORD_REFUSAL="$SANDBOX/keyword-refusal" EVAL_REFUSAL="$SANDBOX/eval-refusal"
+export KEYWORD_REFUSAL="$SANDBOX/keyword-refusal" EVAL_REFUSAL="$SANDBOX/eval-refusal" GETOPTION_FAILS="$SANDBOX/getoption-fails"
 export SYSTEMCTL_LOG="$SANDBOX/systemctl.log"
 : >"$SHADER_STATE"
 echo inactive >"$TD_TUBES_STATE"
@@ -89,6 +89,7 @@ case "$1" in
         else echo "no plugins loaded"; fi ;;
     esac ;;
   getoption)
+    if [[ -e "$GETOPTION_FAILS" ]]; then echo "Couldn't connect"; exit 4; fi
     if [[ "$2" == "debug:damage_tracking" ]]; then echo "int: $(cat "$DAMAGE_STATE")"
     else echo "str: $(cat "$SHADER_STATE")"; echo "set: true"; fi ;;
   keyword)
@@ -1324,6 +1325,23 @@ check "and the next try unbinds it and finishes" \
   "$XDG_STATE_HOME/omarchy/crt/passthrough.frag clean"
 rm -f "$KEYWORD_REFUSAL"
 
+# Asking what is bound can fail too, and no answer is not "nothing of ours".
+ln -sfn "$FAKEPLUG" "$PLUGDIR/brownfamilysports.crt"
+"$FCRT" install >/dev/null 2>&1
+printf '%s' "$XDG_STATE_HOME/omarchy/crt/crt-glass-a.frag" >"$SHADER_STATE"
+rm -f "$PLUGDIR/brownfamilysports.crt"
+touch "$GETOPTION_FAILS"
+mkdir -p "$XDG_RUNTIME_DIR/hypr/s"; : >"$XDG_RUNTIME_DIR/hypr/s/.socket.sock"
+"$GUARDF" run toggle >/dev/null 2>&1
+check "a Hyprland that will not say what is bound keeps the guard" \
+  "$([[ -f $GUARDF && -f $HOOK && -f $LUAF ]] && echo y || echo n)" "y"
+rm -rf "$XDG_RUNTIME_DIR/hypr/s"
+mkdir -p "$SANDBOX/no-session"
+XDG_RUNTIME_DIR="$SANDBOX/no-session" "$GUARDF" run toggle >/dev/null 2>&1
+check "with no Hyprland running there is no glass, so removal finishes" \
+  "$([[ -f $GUARDF || -f $HOOK || -f $LUAF ]] && echo left || echo clean)" "clean"
+rm -f "$GETOPTION_FAILS"
+
 # An update runs nothing of ours, so the guard from the last version is still there.
 ln -sfn "$FAKEPLUG" "$PLUGDIR/brownfamilysports.crt"
 "$FCRT" install >/dev/null 2>&1
@@ -1356,6 +1374,26 @@ reply[0] = "error"
 say(m.swap_in(built) is False and m._LIVE_SLOT is None, "a refused swap is not remembered as live")
 reply[0] = "ok"
 say(m.swap_in(built) is True and m._LIVE_SLOT in map(str, m.SLOTS), "a swap that took is")
+# Slot A is bound, the swap to B is refused, then nobody will say what is bound.
+bound = [str(m.SLOTS[0])]; compiled = []
+def hypr(*a):
+    if a[0] == "getoption": return ""
+    if a[1].endswith("screen_shader") and a[2] != bound[0]:
+        bound[0] = a[2]; compiled.append(a[2])
+    return "ok"
+m._KEYWORD_RETIRED, m._LIVE_SLOT, m.hyprctl = False, None, hypr
+m.write_passthrough()
+say(m.swap_in(built) and compiled and compiled[-1] == bound[0] != str(m.PASSTHROUGH),
+    "a swap made blind still compiles the new glass")
+import threading
+errs = []
+def write():
+    try:
+        for _ in range(300): m.claim(m.STATE / "shared", "x")
+    except OSError as e: errs.append(e)
+ts = [threading.Thread(target=write) for _ in range(4)]
+[t.start() for t in ts]; [t.join() for t in ts]
+say(not errs and not list(m.STATE.glob(".shared*")), "two writers of one file do not trip each other")
 odd = '/tmp/a"b\\beta\n/é.frag'
 if shutil.which("lua"):
     out = subprocess.run(["lua", "-e", f"io.write({m.lua_str(odd)})"], capture_output=True, text=True).stdout
