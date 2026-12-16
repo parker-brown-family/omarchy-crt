@@ -251,9 +251,7 @@ def load():
 
 def save(st):
     STATE.mkdir(parents=True, exist_ok=True)
-    tmp = KNOBS.with_suffix(".json.new")
-    tmp.write_text(json.dumps(st, indent=2, sort_keys=True) + "\n")
-    tmp.replace(KNOBS)
+    replace_text(KNOBS, json.dumps(st, indent=2, sort_keys=True) + "\n")
 
 
 # -------------------------------------------------------------------- colour
@@ -520,12 +518,25 @@ def publish(st, text):
         "shader": str(SHADER),
     }
     STATE.mkdir(parents=True, exist_ok=True)
-    tmp = STATE / "live.json.new"
-    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
-    tmp.replace(STATE / "live.json")
+    replace_text(STATE / "live.json", json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
 
 # --------------------------------------------------------------------- hypr
+
+
+def replace_text(path, text, mode=0o644):
+    """Write a file whole or not at all. Each writer has a temp file of its own, because
+    the watch and a knob can write the same one at once, and sharing it fails whichever
+    renames second."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".crt-new")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def hyprctl(*args):
@@ -912,9 +923,7 @@ def watcher_alive():
 
 def write_tubes(block):
     STATE.mkdir(parents=True, exist_ok=True)
-    tmp = STATE / "tubes.glsl.new"
-    tmp.write_text(block)
-    tmp.replace(TUBES)
+    replace_text(TUBES, block)
 
 
 def tubes_once():
@@ -1478,9 +1487,7 @@ def publish_native(st):
     ch = theme_colours()
     if ch is not None:
         lines += ["PHOSPHOR %.3f %.3f %.3f" % tuple(ch[0]), "GLARE_TINT %.3f %.3f %.3f" % tuple(ch[1])]
-    tmp = NATIVE_DIR / "knobs.txt.new"
-    tmp.write_text("\n".join(lines) + "\n")
-    tmp.replace(NATIVE_DIR / "knobs.txt")
+    replace_text(NATIVE_DIR / "knobs.txt", "\n".join(lines) + "\n")
 
 
 def native_on():
@@ -1749,10 +1756,16 @@ def swap_in(built):
     getoption round trip is contended against a tier-0 redraw like every other.
     The first swap of a session asks Hyprland once; after that we know, because
     we are the only writer. After a refusal we do not know, so the next swap asks.
+
+    When nothing answers, either slot could be the live one, and naming the live one
+    again is "ok" with the old bytes still compiled. Then the passthrough goes first, at
+    the cost of that one flat frame, so whichever slot follows is a new path.
     """
     global _LIVE_SLOT
     if _LIVE_SLOT is None:
         _LIVE_SLOT = live_shader()
+        if _LIVE_SLOT is None and not set_shader(PASSTHROUGH):
+            return False
     slot = SLOTS[1] if _LIVE_SLOT == str(SLOTS[0]) else SLOTS[0]
     slot.write_bytes(built.read_bytes())
     took = set_shader(slot)
@@ -1968,10 +1981,7 @@ def claim(path, text, mode=0o644):
     that is already +x is a script somebody runs.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.crt-new"
-    tmp.write_text(text)
-    tmp.chmod(mode)
-    os.replace(tmp, path)
+    replace_text(path, text, mode)
 
 
 def disown(path):
@@ -2067,6 +2077,14 @@ _owned() {{ [ -f "$1" ] && [ ! -L "$1" ] && grep -qF -- "$_mark" "$1"; }}
 # A compositor that has stopped answering must not hang a theme switch.
 _hypr() {{ timeout 10 hyprctl "$@"; }}
 
+_running() {{
+  local s
+  for s in "${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}"/hypr/*/.socket.sock; do
+    [ -e "$s" ] && return 0
+  done
+  return 1
+}}
+
 # Put the live compositor back to a shader that is not ours. Without this the
 # glass survives on screen until the next Hyprland reload, on a desktop whose
 # owner has just removed the plugin. Only ever touched when what is bound right
@@ -2078,11 +2096,12 @@ _unbind() {{
   [ -f "$_pass" ] || return 0
   local live out
   live=$(_hypr getoption decoration:screen_shader 2>/dev/null)
-  [ "$?" -ne 124 ] || return 1
-  live=$(printf '%s\\n' "$live" | sed -n 's/^str: //p')
   case "$live" in
-    "$_state"/*) ;;
-    *) return 0 ;;
+    "str: $_state"/*) ;;
+    str:*) return 0 ;;
+    # No answer. With no Hyprland running there is no glass to take off; with one
+    # running, nobody knows.
+    *) _running && return 1; return 0 ;;
   esac
   out=$(_hypr keyword decoration:screen_shader "$_pass" 2>/dev/null)
   [ "$out" = ok ] && return 0
